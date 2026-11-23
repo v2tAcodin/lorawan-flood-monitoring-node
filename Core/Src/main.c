@@ -18,15 +18,12 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "i2c.h"
 #include "gpio.h"
 #include "adc.h"
 #include "usart.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "ssd1306.h"
-#include "ssd1306_fonts.h"
 #include <stdio.h>
 #include <string.h>
 /* USER CODE END Includes */
@@ -50,7 +47,7 @@
 
 /* USER CODE BEGIN PV */
 // --- CẤU HÌNH THANG ĐO CẢM BIẾN MỨC NƯỚC (0 - 5M, 0 - 3.3V) ---
-#define SENSOR_ZERO_OFFSET_VOLTAGE 0.12f // Điện áp ban đầu khi ở ngoài không khí (0cm)
+#define SENSOR_ZERO_OFFSET_VOLTAGE 0.10f // Điện áp ban đầu khi ở ngoài không khí (0cm)
 #define SENSOR_MAX_VOLTAGE         3.30f // Điện áp ngõ ra lớn nhất của cảm biến (V)
 #define SENSOR_MAX_WATER_LEVEL_CM  500.0f// Chiều cao mức nước tối đa: 5 mét = 500 cm
 #define ADC_SAMPLE_COUNT           32    // Tăng lên 32 mẫu để khử nhiễu tốt hơn
@@ -64,8 +61,6 @@ volatile float g_voltage = 0.0f;
 volatile float g_pressure_bar = 0.0f;
 volatile float g_pressure_kpa = 0.0f;
 volatile float g_water_level_cm = 0.0f; // Mức nước tính bằng centimet (cm)
-
-char display_line[32];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -119,21 +114,11 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  MX_I2C1_Init();
   MX_ADC1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
   // 1. Hiệu chuẩn ADC1 trên STM32F1
   HAL_ADCEx_Calibration_Start(&hadc1);
-
-  // 2. Khởi động màn hình OLED SSD1306
-  HAL_Delay(100);             // Đợi màn hình nạp tụ nguồn ổn định
-  ssd1306_Init();             // Gửi tập lệnh khởi tạo OLED
-  ssd1306_Fill(Black);        // Xóa sạch bộ đệm
-  ssd1306_SetCursor(10, 20);
-  ssd1306_WriteString("SYSTEM READY", Font_11x18, White);
-  ssd1306_UpdateScreen();     // Xuất dữ liệu lên màn hình
-  HAL_Delay(1000);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -161,14 +146,22 @@ int main(void)
       raw_level_cm = SENSOR_MAX_WATER_LEVEL_CM;
     }
 
-    // 1. Bộ lọc thông thấp số EMA (Exponential Moving Average):
-    // Giúp số liệu mượt mà, triệt tiêu xung nhiễu ngẫu nhiên của ADC
+    // 1. Bộ lọc thông thấp số thích nghi (Adaptive EMA filter):
+    // - Khi có biến động lớn (> 2.0cm, ví dụ khi nhúng/rút cảm biến khỏi nước): bắt kịp ngay lập tức!
+    // - Khi dao động nhỏ: dùng bộ lọc 85% cũ + 15% mới để triệt tiêu sóng nước và nhiễu ADC
     static float s_ema_level = -1.0f;
     if (s_ema_level < 0.0f) {
       s_ema_level = raw_level_cm;
     } else {
-      // 85% giá trị cũ + 15% giá trị mới: phản hồi mượt mà, số cực kỳ êm
-      s_ema_level = 0.85f * s_ema_level + 0.15f * raw_level_cm;
+      float step = raw_level_cm - s_ema_level;
+      if (step < 0.0f) step = -step;
+      if (step > 2.0f) {
+        // Biến động lớn: cập nhật ngay để nhảy vọt bắt kịp giá trị thực tức thì
+        s_ema_level = 0.20f * s_ema_level + 0.80f * raw_level_cm;
+      } else {
+        // Biến động nhỏ: lọc phẳng mượt mà, triệt nhiễu
+        s_ema_level = 0.85f * s_ema_level + 0.15f * raw_level_cm;
+      }
     }
 
     // 2. Bộ lọc chống rung số thập phân (Deadband filter 0.2cm):
@@ -187,45 +180,28 @@ int main(void)
     // Quy đổi thêm đơn vị kPa (1 Bar = 100 kPa)
     g_pressure_kpa = g_pressure_bar * 100.0f;
 
-    // --- BƯỚC 3: HIỂN THỊ LÊN MÀN HÌNH OLED ---
-    ssd1306_Fill(Black); // Xóa bộ đệm màn hình
+    // --- BƯỚC 3: TRUYỀN DỮ LIỆU SANG ESP32-C3 ĐỊNH KỲ 5 GIÂY (NON-BLOCKING) ---
+    static uint32_t s_last_tx_tick = 0;
+    uint32_t now_tick = HAL_GetTick();
 
-    // Dòng 1: Tiêu đề giao diện
-    ssd1306_SetCursor(25, 2);
-    ssd1306_WriteString("WATER LEVEL", Font_7x10, White);
+    // Gửi ngay gói đầu tiên, sau đó cứ mỗi 5000ms (5 giây) gửi 1 lần sang ESP32
+    if (s_last_tx_tick == 0 || (now_tick - s_last_tx_tick) >= 5000) {
+      s_last_tx_tick = now_tick;
 
-    // Kẻ một đường ngang phân cách tiêu đề
-    ssd1306_DrawLine(0, 14, 127, 14, White);
+      char uart_tx_buf[140];
+      float water_percent = (g_water_level_cm / SENSOR_MAX_WATER_LEVEL_CM) * 100.0f;
+      if (water_percent > 100.0f) water_percent = 100.0f;
+      if (water_percent < 0.0f) water_percent = 0.0f;
+      snprintf(uart_tx_buf, sizeof(uart_tx_buf), 
+               "{\"level\":%.1f,\"volt\":%.2f,\"percent\":%.1f,\"press\":%.3f,\"raw\":%lu}\n", 
+               g_water_level_cm, g_voltage, water_percent, g_pressure_bar, g_adc_raw);
+      HAL_UART_Transmit(&huart1, (uint8_t*)uart_tx_buf, strlen(uart_tx_buf), 100);
 
-    // Dòng 2: Hiển thị giá trị mức nước cỡ chữ lớn (Font 11x18)
-    sprintf(display_line, "%.1f cm", g_water_level_cm);
-    ssd1306_SetCursor(20, 18);
-    ssd1306_WriteString(display_line, Font_11x18, White);
+      // Nháy LED PC13 mỗi khi gửi xong 1 gói tin
+      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+    }
 
-    // Dòng 3: Hiển thị áp suất tương ứng (3 số thập phân vì thang 0-5m P tối đa ~0.49 Bar)
-    sprintf(display_line, "P:  %.3f Bar", g_pressure_bar);
-    ssd1306_SetCursor(5, 40);
-    ssd1306_WriteString(display_line, Font_7x10, White);
-
-    // Dòng 4: Hiển thị điện áp ngõ vào tại chân ADC
-    sprintf(display_line, "Vin: %.2f V", g_voltage);
-    ssd1306_SetCursor(5, 52);
-    ssd1306_WriteString(display_line, Font_7x10, White);
-
-    // LỆNH QUAN TRỌNG: Cập nhật toàn bộ khung hình ra màn hình vật lý
-    ssd1306_UpdateScreen();
-
-    // --- BƯỚC 4: TRUYỀN DỮ LIỆU SANG ESP32-C3 QUA UART (JSON FRAMING '\n') ---
-    char uart_tx_buf[140];
-    float water_percent = (g_water_level_cm / SENSOR_MAX_WATER_LEVEL_CM) * 100.0f;
-    if (water_percent > 100.0f) water_percent = 100.0f;
-    if (water_percent < 0.0f) water_percent = 0.0f;
-    snprintf(uart_tx_buf, sizeof(uart_tx_buf), 
-             "{\"level\":%.1f,\"volt\":%.2f,\"percent\":%.1f,\"press\":%.3f,\"raw\":%lu}\n", 
-             g_water_level_cm, g_voltage, water_percent, g_pressure_bar, g_adc_raw);
-    HAL_UART_Transmit(&huart1, (uint8_t*)uart_tx_buf, strlen(uart_tx_buf), 100);
-
-    HAL_Delay(300); // Tốc độ làm tươi hiển thị: ~3 lần/giây
+    HAL_Delay(100); // Lấy mẫu & lọc số liên tục mỗi 100ms (cực nhạy, cập nhật tức thì)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
